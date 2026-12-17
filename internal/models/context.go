@@ -189,11 +189,14 @@ func (s *StateBag) SignalPeerGone() {
 	s.peerOnce.Do(func() { close(s.peerClosedCh) })
 }
 
+const defaultWriteTimeout = 5 * time.Second
+
 // WriteData 在 writeMu 保护下发送一条数据帧文本
 // （gorilla 要求单写者；直接写路径与 sendLoop 共享同一把锁）。
 func (c *Connection) WriteData(payload []byte) error {
 	c.State.writeMu.Lock()
 	defer c.State.writeMu.Unlock()
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 	return c.Conn.WriteMessage(websocket.TextMessage, payload)
 }
 
@@ -207,8 +210,60 @@ type Connection struct {
 	Conn       *websocket.Conn
 	State      *StateBag
 
+	authMu        sync.Mutex
+	tokenVersion  int64
+	expiresAtUnix int64
+	slotReleaser  func()
+
 	hubMu sync.Mutex
 	hub   HubRef
+}
+
+// SetAuth 记录当前连接签发令牌的 TokenVersion 与过期时间戳（Unix 秒）。
+func (c *Connection) SetAuth(tokenVersion, expiresAtUnix int64) {
+	c.authMu.Lock()
+	c.tokenVersion = tokenVersion
+	c.expiresAtUnix = expiresAtUnix
+	c.authMu.Unlock()
+}
+
+// TokenVersion 返回签发该连接令牌时的版本号（未设置返回 0）。
+func (c *Connection) TokenVersion() int64 {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return c.tokenVersion
+}
+
+// ExpiresAtUnix 返回该连接令牌的过期时间戳（未设置返回 0）。
+func (c *Connection) ExpiresAtUnix() int64 {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return c.expiresAtUnix
+}
+
+// SetSlotReleaser 绑定连接槽位释放函数（应为幂等函数）。
+func (c *Connection) SetSlotReleaser(fn func()) {
+	c.authMu.Lock()
+	c.slotReleaser = fn
+	c.authMu.Unlock()
+}
+
+// SlotReleaser 返回当前绑定的槽位释放函数。
+func (c *Connection) SlotReleaser() func() {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return c.slotReleaser
+}
+
+// ReleaseSlot 释放连接占用槽位（若未绑定或已释放则安全空操作）。
+func (c *Connection) ReleaseSlot() {
+	c.authMu.Lock()
+	fn := c.slotReleaser
+	c.slotReleaser = nil
+	c.authMu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // NewConnection 构造（provisional 或转正连接）。

@@ -644,6 +644,27 @@ _check_version_shape() {
     esac
 }
 
+_check_port_shape() {
+    case "$PORT" in
+        ""|*[!0-9]*) die "端口必须是 1-65535 的整数：$PORT" ;;
+    esac
+    if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+        die "端口超出范围（1-65535）：$PORT"
+    fi
+}
+
+_check_bind_shape() {
+    case "$BIND" in
+        ""|*[!0-9A-Za-z.:_-]*) die "监听地址含非法字符：$BIND" ;;
+    esac
+}
+
+_check_cn_shape() {
+    case "$CN" in
+        ""|*[!0-9A-Za-z._-]*) die "证书 CN 含非法字符：$CN（只允许字母、数字、点、下划线、连字符）。" ;;
+    esac
+}
+
 payload_name() {
     printf 'TextCascade.Server-%s-linux-%s.tar.gz' "$VERSION" "$ARCH_TAG"
 }
@@ -684,25 +705,23 @@ download_payload() {
     fi
 
     if [ "$NO_VERIFY" = 0 ]; then
-        if [ "$_got_checks" = 1 ]; then
-            _want=
-            while read -r _h _f; do
-                _f=${_f#\*}
-                case "$_f" in
-                    "$_name"|*"/$_name") _want=$_h; break ;;
-                esac
-            done < "$_checks"
-
-            if [ -n "$_want" ]; then
-                _actual=$(sha256_of "$PAYLOAD")
-                [ "$_want" = "$_actual" ] || die "SHA-256 校验失败：期望 $_want，实际 $_actual。"
-                say "SHA-256 校验通过（$_want）。"
-            else
-                warn "校验文件中没有 $_name 的记录，跳过校验。"
-            fi
-        else
-            warn "该 Release 未提供 checksums-sha256.txt，跳过校验。"
+        if [ "$_got_checks" != 1 ]; then
+            die "未获取到 checksums-sha256.txt，中止安装（若确认来源可信且需跳过校验，请显式加 --no-verify）。"
         fi
+        _want=
+        while read -r _h _f; do
+            _f=${_f#\*}
+            case "$_f" in
+                "$_name"|*"/$_name") _want=$_h; break ;;
+            esac
+        done < "$_checks"
+
+        if [ -z "$_want" ]; then
+            die "校验文件中没有 $_name 的记录，中止安装（若需跳过校验，请显式加 --no-verify）。"
+        fi
+        _actual=$(sha256_of "$PAYLOAD")
+        [ "$_want" = "$_actual" ] || die "SHA-256 校验失败：期望 $_want，实际 $_actual。"
+        say "SHA-256 校验通过（$_want）。"
     fi
 }
 
@@ -747,6 +766,7 @@ prepare_certificate() {
     if [ "$SELF_SIGNED" = 1 ]; then
         need_openssl
         [ -n "$CN" ] || CN=$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo localhost)
+        _check_cn_shape
         CERT_NAME=server.pem
         warn "将生成自签证书（CN=$CN）。生产环境请改用可信证书，并把文件放到 $CERT_DIR。"
         _cert=$CERT_DIR/$CERT_NAME
@@ -795,7 +815,18 @@ prepare_certificate() {
                 ;;
         esac
 
-        chmod 0644 "$CERT_DIR/$CERT_NAME"
+        case "$(printf '%s' "$CERT_NAME" | tr 'A-Z' 'a-z')" in
+            *.pfx|*.p12)
+                chmod 0600 "$CERT_DIR/$CERT_NAME"
+                ;;
+            *)
+                if grep -q 'BEGIN .*PRIVATE KEY' "$CERT_DIR/$CERT_NAME" 2>/dev/null; then
+                    chmod 0600 "$CERT_DIR/$CERT_NAME"
+                else
+                    chmod 0644 "$CERT_DIR/$CERT_NAME"
+                fi
+                ;;
+        esac
         if [ -f "$CERT_DIR/$_stem.key" ]; then
             chmod 0600 "$CERT_DIR/$_stem.key"
         fi
@@ -906,6 +937,8 @@ write_env() {
 }
 
 write_config() {
+    _check_port_shape
+    _check_bind_shape
     CONFIG_CHANGED=0
     _existing_port=
     if [ -f "$CONFIG_FILE" ]; then
@@ -953,7 +986,11 @@ write_users_if_missing() {
 # 127（ELIBBAD 等）。不能用 --version 探测：1.0.0-Alpha 及更早版本没有该参数。
 binary_is_runnable() {
     _code=0
-    "$1" >/dev/null 2>&1 || _code=$?
+    if id "$SERVICE_USER" >/dev/null 2>&1; then
+        run_as_service "$1" >/dev/null 2>&1 || _code=$?
+    else
+        "$1" >/dev/null 2>&1 || _code=$?
+    fi
     case "$_code" in
         126|127) return 1 ;;
         *) return 0 ;;
@@ -981,7 +1018,11 @@ binary_is_self_contained() {
 
 # 读取二进制自报版本。老版本不支持 --version 时输出为空，返回非零。
 binary_reports_version() {
-    _out=$("$1" --version 2>/dev/null || true)
+    if id "$SERVICE_USER" >/dev/null 2>&1; then
+        _out=$(run_as_service "$1" --version 2>/dev/null || true)
+    else
+        _out=$("$1" --version 2>/dev/null || true)
+    fi
     case "$_out" in
         "$APP "[0-9]*) printf '%s\n' "${_out#"$APP "}" ; return 0 ;;
         *) return 1 ;;

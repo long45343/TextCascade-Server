@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -456,6 +457,69 @@ func TestRecoveryWindowIgnoresStaleSnapshot(t *testing.T) {
 
 	assert.Nil(t, h.Latest())
 	assert.EqualValues(t, 7, h.Version())
+}
+
+func TestJobQueueIsBoundedAndClearsPoppedSlots(t *testing.T) {
+	h, _ := newTestHub(t, 0)
+	cfg := newTestConfig()
+	conn := newDummyConnection(t, cfg, "c1")
+
+	for i := 0; i < 256; i++ {
+		assert.True(t, h.TryWriteJob(models.PongJob{Connection: conn}), "slot %d should succeed", i)
+	}
+	assert.False(t, h.TryWriteJob(models.PongJob{Connection: conn}), "257th job should be rejected when bounded queue is full")
+}
+
+func TestRecoveryWindowRejectsOverflowAndExcessiveVersionJump(t *testing.T) {
+	path := t.TempDir() + "/state.json"
+
+	initialStore, err := state.NewStore(path, 0, nil)
+	require.NoError(t, err)
+	initialStore.SaveVersion("alice", 10)
+	initialStore.Flush()
+	initialStore.Stop()
+
+	cfg := newTestConfig()
+	stateStore, err := state.NewStore(path, 0, nil)
+	require.NoError(t, err)
+	t.Cleanup(stateStore.Stop)
+	srv := syncserver.New(cfg, &users.UsersFile{}, stateStore, noOpHasher{}, clock.System, silentTestLogger())
+	testStart := time.Unix(1760000000, 0).UTC()
+
+	h := hub.New("alice", cfg, testStart, srv, stateStore, 10)
+	// MaxUint64 与超出跃迁上限(+1001)的快照均应被拒绝。
+	h.AcceptSnapshot(&protocol.ClientHello{
+		ClientID:          "evil-max",
+		ClientName:        "Evil Max",
+		LastServerVersion: math.MaxUint64,
+		Snapshot:          &protocol.ClipSnapshot{Payload: "overflow", Encrypted: false, Hash: "h1", LocalModifiedAtUtc: testStart},
+	})
+	h.AcceptSnapshot(&protocol.ClientHello{
+		ClientID:          "evil-jump",
+		ClientName:        "Evil Jump",
+		LastServerVersion: 1011,
+		Snapshot:          &protocol.ClipSnapshot{Payload: "jump", Encrypted: false, Hash: "h2", LocalModifiedAtUtc: testStart},
+	})
+	// 合法上限(+1000)内的快照应可恢复。
+	h.AcceptSnapshot(&protocol.ClientHello{
+		ClientID:          "good-jump",
+		ClientName:        "Good Jump",
+		LastServerVersion: 1010,
+		Snapshot:          &protocol.ClipSnapshot{Payload: "valid", Encrypted: false, Hash: "h3", LocalModifiedAtUtc: testStart},
+	})
+
+	h.CloseRecoveryWindow(testStart.Add(3 * time.Second))
+
+	require.NotNil(t, h.Latest())
+	assert.EqualValues(t, 1010, h.Version())
+	assert.Equal(t, "valid", h.Latest().Payload)
+
+	// 后续正常应用 clip 不发生溢出 panic。
+	sender := newDummyConnection(t, cfg, "good-jump")
+	assert.NotPanics(t, func() {
+		h.ApplyClip(clipByID("id-after", "next", "h4", false), sender, testStart.Add(4*time.Second))
+	})
+	assert.EqualValues(t, 1011, h.Version())
 }
 
 func fmtID(index int) string      { return "id-" + itoa(index) }

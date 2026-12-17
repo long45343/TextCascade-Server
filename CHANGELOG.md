@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-17
+
+### Security
+- Active WebSocket sessions are now terminated immediately upon `users.json` reload when a user is disabled, deleted, or has their `tokenVersion` incremented (`credentials_revoked`), and expired tokens are disconnected during heartbeat scans (`token_expired`).
+- `user passwd` now automatically increments `tokenVersion` and the `nextTokenVersion` watermark (with overflow fail-fast) so existing tokens are invalidated on password change.
+- Hardened HTTP and WebSocket resource bounds: layered HTTP timeouts (`ReadHeaderTimeout: 5s`, `IdleTimeout: 60s`, `MaxHeaderBytes: 64 KiB`, 10s login body read deadline), fixed WebSocket concurrency limits (256 global / 16 per user) with 5s write timeouts, bounded circular per-user hub job queue (capacity 256) clearing popped references, and bounded Argon2id verification concurrency with a 1024-byte password cap and strict parameter bounds (`m ∈ [1, 1048576]`, `t ∈ [1, 100]`, `p ∈ [1, 255]`).
+- Restricted recovery-window snapshot `lastServerVersion` acceptance (`<= math.MaxUint64/2` and at most `+1000` above persisted version) to prevent permanent version-overflow DoS.
+- Escaped control characters, newlines, spaces, and quotes in single-line security logs to prevent CWE-117 log injection.
+- Enforced minimum TLS 1.2 (`tls.VersionTLS12`), validated PEM leaf certificate/private key correspondence at startup, and restricted WebSocket `Origin` checks to empty origins or configured `server.allowed_origins`.
+- Hardened `install.sh` (mode `0600` for PFX/P12 and key-bearing PEM files, fail-closed SHA-256 verification unless `--no-verify` is specified, non-root binary probing via service user, parameter charset validation) and `deploy/textcascade-server.service` (`ProtectSystem=strict`, explicit `ReadWritePaths`, `PrivateDevices`, `ProtectKernelTunables`, `ProtectControlGroups`, empty `CapabilityBoundingSet`).
+
+### Added
+- Optional `server.trusted_proxies` (IP/CIDR list) for safe right-to-left `X-Forwarded-For` client IP resolution behind trusted reverse proxies, and optional `server.allowed_origins` for WebSocket origin allowlisting.
+- Interactive installation wizard in `install.sh` for bare runs.
+- Unit and integration security test coverage across `config`, `auth`, `cli`, `core`, `hub`, `logging`, and `hosting`.
+
+### Fixed
+- Fixed `parseErr.CodeName()` missing invocation parentheses in `reject` security logs.
+- Fixed login rate limiter `MaxKeys` saturation locking out new legitimate users globally by evicting expired/oldest entries instead.
+- Added a 2s hard timeout to graceful shutdown WebSocket close-handshake waiting so unresponsive peers cannot hang shutdown or prevent `state.json` flushing; ensured `readLoop` exit cancels connection context immediately to wake `sendLoop`.
+- Switched `auth.writeError` from `fmt.Sprintf("%q")` to standard `encoding/json` marshaling.
+
 ## [1.0.0] - 2026-10-21
 
 ### Added

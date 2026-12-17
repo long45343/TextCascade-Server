@@ -83,3 +83,50 @@ func TestLoadTOMLRejectsInvalid(t *testing.T) {
 	_, err = config.LoadTOML(path2, config.Defaults())
 	assert.Error(t, err)
 }
+
+func TestLoadTOMLParsesTrustedProxiesAndAllowedOrigins(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.toml")
+	content := `[server]
+trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+allowed_origins = ["https://app.example.com"]
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	cfg, err := config.LoadTOML(path, config.Defaults())
+	require.NoError(t, err)
+	cfg.TokenSecret = make([]byte, 32)
+	assert.Equal(t, []string{"127.0.0.1", "10.0.0.0/8"}, cfg.Server.TrustedProxies)
+	assert.Equal(t, []string{"https://app.example.com"}, cfg.Server.AllowedOrigins)
+	assert.NoError(t, cfg.Validate())
+}
+
+func TestLoadTOMLRejectsInvalidStringSliceType(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad3.toml")
+	require.NoError(t, os.WriteFile(path, []byte("[server]\ntrusted_proxies = [123]\n"), 0o644))
+	_, err := config.LoadTOML(path, config.Defaults())
+	assert.Error(t, err)
+}
+
+func TestValidateRejectsInvalidProxiesOriginsAndArgon2Bounds(t *testing.T) {
+	base := config.Defaults()
+	base.TokenSecret = make([]byte, 32)
+
+	badProxy := base
+	badProxy.Server.TrustedProxies = []string{"not-an-ip"}
+	assert.Error(t, (&badProxy).Validate())
+
+	badOrigin := base
+	badOrigin.Server.AllowedOrigins = []string{"https://a.com bad"}
+	assert.Error(t, (&badOrigin).Validate())
+
+	badParallel := base
+	badParallel.Auth.Argon2Parallelism = 256
+	assert.Error(t, (&badParallel).Validate())
+
+	badMemory := base
+	badMemory.Auth.Argon2MemoryKiB = 1048577
+	assert.Error(t, (&badMemory).Validate())
+
+	badIter := base
+	badIter.Auth.Argon2Iterations = 101
+	assert.Error(t, (&badIter).Validate())
+}

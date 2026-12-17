@@ -4,6 +4,7 @@
 package hosting
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
@@ -66,6 +67,9 @@ func loadPEM(certificatePath string) (tls.Certificate, error) {
 
 	// 叶证书为首个证书，其余按原顺序作为链（等价 C# ImportFromPemFile + 叶替换/插入）。
 	leaf := certificates[0]
+	if !privateKeyMatchesPublic(privateKey, leaf.PublicKey) {
+		return tls.Certificate{}, fmt.Errorf("Unable to load PEM certificate '%s': private key does not match certificate public key.", certificatePath)
+	}
 	chain := make([][]byte, 0, len(certificates))
 	chain = append(chain, leaf.Raw)
 	for _, cert := range certificates[1:] {
@@ -147,6 +151,20 @@ func validKey(key any) bool {
 	switch key.(type) {
 	case *rsa.PrivateKey, *ecdsa.PrivateKey, ed25519.PrivateKey:
 		return true
+	default:
+		return false
+	}
+}
+
+func privateKeyMatchesPublic(privateKey any, publicKey crypto.PublicKey) bool {
+	switch k := privateKey.(type) {
+	case *rsa.PrivateKey:
+		return k.PublicKey.Equal(publicKey)
+	case *ecdsa.PrivateKey:
+		return k.PublicKey.Equal(publicKey)
+	case ed25519.PrivateKey:
+		pub, ok := k.Public().(ed25519.PublicKey)
+		return ok && pub.Equal(publicKey)
 	default:
 		return false
 	}

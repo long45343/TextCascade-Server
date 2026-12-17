@@ -80,15 +80,18 @@ func Run(args []string) int {
 
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{certificate},
-		// Q11：仅 HTTP/1.1（RFC6455 升级仅存在于 HTTP/1.1）。
+		// Q11：仅 HTTP/1.1（RFC6455 升级仅存在于 HTTP/1.1），最低 TLS 1.2。
 		NextProtos: []string{"http/1.1"},
-		// MinVersion 不显式设置：跟随 Go/OS 默认（对齐 §13.4 现状）。
+		MinVersion: tls.VersionTLS12,
 	}
 	httpServer := &http.Server{
-		Addr:      net.JoinHostPort(cfg.Server.Bind, strconv.Itoa(cfg.Server.Port)),
-		Handler:   mux,
-		TLSConfig: tlsConfig,
-		ErrorLog:  nil,
+		Addr:              net.JoinHostPort(cfg.Server.Bind, strconv.Itoa(cfg.Server.Port)),
+		Handler:           mux,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		ErrorLog:          nil,
 	}
 
 	scannerCtx, scannerStop := context.WithCancel(context.Background())

@@ -3,6 +3,7 @@ package auth_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -225,4 +226,83 @@ func TestLoginSuccessResponse(t *testing.T) {
 	assert.NotContains(t, body, "needsRehash")
 	// expiresAtUtc 使用 C# "O" 往返格式：7 位小数 + +00:00
 	assert.Regexp(t, `"expiresAtUtc":"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.0000000\+00:00"`, body)
+}
+
+func TestLoginRejectsExcessivelyLongPassword(t *testing.T) {
+	hasher := newAuthRecordingHasher()
+	cfg := loginTestConfig()
+	f := &users.UsersFile{NextTokenVersion: 2, Users: []users.UserRecord{
+		{Username: "alice", PasswordHash: "valid-hash", TokenVersion: 1},
+	}}
+	srv, cleanup := newLoginServer(t, cfg, hasher, f)
+	defer cleanup()
+
+	rec := doLogin(cfg, srv.LoginDeps(), "alice", strings.Repeat("a", 1025))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "Password too long.")
+	assert.Empty(t, hasher.verifyPairs)
+}
+
+func TestLoginTrustedProxyXForwardedForAndSpoofProtection(t *testing.T) {
+	hasher := newAuthRecordingHasher()
+	cfg := loginTestConfig()
+	cfg.RateLimit.LoginIpPerMinute = 1
+	cfg.RateLimit.LoginUserPerMinute = 10
+	cfg.Server.TrustedProxies = []string{"10.0.0.0/8"}
+	f := &users.UsersFile{NextTokenVersion: 2, Users: []users.UserRecord{
+		{Username: "alice", PasswordHash: "valid-hash", TokenVersion: 1},
+	}}
+	srv, cleanup := newLoginServer(t, cfg, hasher, f)
+	defer cleanup()
+
+	// 来自可信反代的请求：应按 XFF 真实客户端 IP 限流，而非反代 IP。
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"alice","password":"wrong"}`))
+	req1.RemoteAddr = "10.0.0.5:12345"
+	req1.Header.Set("X-Forwarded-For", "203.0.113.10, 10.0.0.2")
+	rec1 := httptest.NewRecorder()
+	auth.HandleLogin(rec1, req1, cfg, srv.LoginDeps())
+	assert.Equal(t, http.StatusUnauthorized, rec1.Code)
+
+	// 同一可信反代但不同真实客户端 IP：不应被上一个客户端 IP 限流。
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"alice","password":"wrong"}`))
+	req2.RemoteAddr = "10.0.0.5:12346"
+	req2.Header.Set("X-Forwarded-For", "203.0.113.11")
+	rec2 := httptest.NewRecorder()
+	auth.HandleLogin(rec2, req2, cfg, srv.LoginDeps())
+	assert.Equal(t, http.StatusUnauthorized, rec2.Code)
+
+	// 非可信直连客户端伪造 XFF：仍按其真实 RemoteAddr 限流。
+	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"alice","password":"wrong"}`))
+	req3.RemoteAddr = "198.51.100.7:1111"
+	req3.Header.Set("X-Forwarded-For", "203.0.113.99")
+	rec3 := httptest.NewRecorder()
+	auth.HandleLogin(rec3, req3, cfg, srv.LoginDeps())
+	assert.Equal(t, http.StatusUnauthorized, rec3.Code)
+
+	req4 := httptest.NewRequest(http.MethodPost, "/api/v1/login", strings.NewReader(`{"username":"alice","password":"wrong"}`))
+	req4.RemoteAddr = "198.51.100.7:2222"
+	req4.Header.Set("X-Forwarded-For", "203.0.113.100")
+	rec4 := httptest.NewRecorder()
+	auth.HandleLogin(rec4, req4, cfg, srv.LoginDeps())
+	assert.Equal(t, http.StatusTooManyRequests, rec4.Code)
+}
+
+func TestLoginVerifySemaphoreFullReturns503(t *testing.T) {
+	hasher := newAuthRecordingHasher()
+	cfg := loginTestConfig()
+	f := &users.UsersFile{NextTokenVersion: 2, Users: []users.UserRecord{
+		{Username: "alice", PasswordHash: "valid-hash", TokenVersion: 1},
+	}}
+	srv, cleanup := newLoginServer(t, cfg, hasher, f)
+	defer cleanup()
+
+	deps := srv.LoginDeps()
+	deps.VerifySem = make(chan struct{}, 1)
+	deps.VerifySem <- struct{}{} // 占满信号量
+
+	rec := doLogin(cfg, deps, "alice", "correct-password")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	var errObj map[string]string
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errObj))
+	assert.Equal(t, "server_busy", errObj["error"])
 }

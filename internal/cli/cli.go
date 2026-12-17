@@ -217,17 +217,29 @@ func commandPasswd(args []string, hasher auth.PasswordHasher, cfg *config.Runtim
 		return Error
 	}
 
+	newVersion := usersFile.NextTokenVersion
+	if newVersion <= 0 || newVersion == 9223372036854775807 {
+		fmt.Fprintln(os.Stderr, "nextTokenVersion overflow; refusing to update password.")
+		return Error
+	}
+
 	password, err := readPassword("New password: ", args)
 	if err != nil {
 		panic(err)
 	}
 	hash := hasher.Hash(password, createArgon2Params(cfg))
 	usersFile.Users[index].PasswordHash = hash
+	usersFile.Users[index].TokenVersion = newVersion
+	next, err := incrementWatermark(usersFile.NextTokenVersion)
+	if err != nil {
+		panic(err)
+	}
+	usersFile.NextTokenVersion = next
 	if err := users.Save(usersPath, usersFile); err != nil {
 		fmt.Fprintf(os.Stderr, "Configuration error: %v\n", err)
 		return Error
 	}
-	fmt.Printf("Password updated for %s.\n", username)
+	fmt.Printf("Password updated for %s (new tokenVersion %d).\n", username, newVersion)
 	return Ok
 }
 

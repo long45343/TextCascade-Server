@@ -3,12 +3,15 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/long45343/TextCascade-Server/internal/clock"
@@ -22,7 +25,12 @@ import (
 // ErrLoginParse 是 LoginParseException 的哨兵 error。
 var ErrLoginParse = errors.New("login parse error")
 
-const maxLoginBodyBytes = 16384
+const (
+	maxLoginBodyBytes    = 16384
+	maxPasswordBytes     = 1024
+	loginBodyReadTimeout = 10 * time.Second
+	verifySemWaitTimeout = 2 * time.Second
+)
 
 // LoginDeps 收敛登录处理所需的协作者（由 hosting 从 sync.Server 装配），
 // 避免 auth → sync 的包环。
@@ -34,6 +42,7 @@ type LoginDeps struct {
 	Params    Params
 	DummyHash string
 	Logger    *slog.Logger
+	VerifySem chan struct{}
 }
 
 type loginRequest struct {
@@ -43,7 +52,7 @@ type loginRequest struct {
 
 // HandleLogin 对应 C# HandleLoginAsync，全部内联逻辑 1:1。
 func HandleLogin(w http.ResponseWriter, r *http.Request, cfg *config.RuntimeConfig, deps *LoginDeps) {
-	ip := remoteIP(r)
+	ip := clientIP(r, cfg.Server.TrustedProxies)
 	now := deps.Clock.Now()
 
 	request, err := parseLoginRequest(w, r)
@@ -60,6 +69,21 @@ func HandleLogin(w http.ResponseWriter, r *http.Request, cfg *config.RuntimeConf
 			logging.Field{Key: "reason", Value: "rate_limited"})
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many login attempts.")
 		return
+	}
+
+	if deps.VerifySem != nil {
+		timer := time.NewTimer(verifySemWaitTimeout)
+		select {
+		case deps.VerifySem <- struct{}{}:
+			timer.Stop()
+			defer func() { <-deps.VerifySem }()
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			writeError(w, http.StatusServiceUnavailable, "server_busy", "Server is busy. Please retry.")
+			return
+		}
 	}
 
 	userLookup := deps.Lookup()
@@ -111,6 +135,7 @@ func parseLoginRequest(w http.ResponseWriter, r *http.Request) (loginRequest, er
 		return loginRequest{}, errors.New("Request body too large.")
 	}
 
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(loginBodyReadTimeout))
 	body := http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	raw, err := io.ReadAll(body)
 	if err != nil {
@@ -134,6 +159,9 @@ func parseLoginRequest(w http.ResponseWriter, r *http.Request) (loginRequest, er
 		passwordValue == nil || !passwordValue.IsString() || passwordValue.Str() == "" {
 		return loginRequest{}, errors.New("Missing username or password.")
 	}
+	if len(passwordValue.Str()) > maxPasswordBytes {
+		return loginRequest{}, errors.New("Password too long.")
+	}
 
 	return loginRequest{Username: usernameValue.Str(), Password: passwordValue.Str()}, nil
 }
@@ -152,18 +180,73 @@ func hasExactlyLoginFields(root *protocol.Node) bool {
 	return len(seen) == 2
 }
 
-func remoteIP(r *http.Request) string {
+func clientIP(r *http.Request, trustedProxies []string) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peerAddr, err := netip.ParseAddr(strings.TrimSpace(host))
 	if err != nil {
 		return "unknown"
 	}
-	return host
+	if len(trustedProxies) == 0 || !isTrustedProxy(peerAddr, trustedProxies) {
+		return peerAddr.String()
+	}
+
+	xff := r.Header.Get("X-Forwarded-For")
+	if strings.TrimSpace(xff) == "" {
+		return peerAddr.String()
+	}
+
+	parts := strings.Split(xff, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		candidateText := strings.TrimSpace(parts[i])
+		if candidateText == "" {
+			continue
+		}
+		candidateAddr, err := netip.ParseAddr(candidateText)
+		if err != nil {
+			return peerAddr.String()
+		}
+		if !isTrustedProxy(candidateAddr, trustedProxies) {
+			return candidateAddr.String()
+		}
+	}
+	return peerAddr.String()
 }
 
-// writeError 对应 C# WriteError：400 invalid_request 统一形态。
+func isTrustedProxy(addr netip.Addr, trusted []string) bool {
+	for _, entry := range trusted {
+		trimmed := strings.TrimSpace(entry)
+		if prefix, err := netip.ParsePrefix(trimmed); err == nil {
+			if prefix.Contains(addr) {
+				return true
+			}
+			continue
+		}
+		if single, err := netip.ParseAddr(trimmed); err == nil {
+			if single == addr {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// writeError 使用标准库 JSON 编码，避免控制字符转义不规范。
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	payload := fmt.Sprintf(`{"error":%q,"message":%q}`, code, message)
-	_, _ = w.Write([]byte(payload))
+	payload, err := json.Marshal(struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}{
+		Error:   code,
+		Message: message,
+	})
+	if err != nil {
+		_, _ = w.Write([]byte(`{"error":"internal_error","message":"Internal error."}`))
+		return
+	}
+	_, _ = w.Write(payload)
 }

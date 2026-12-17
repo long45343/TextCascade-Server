@@ -123,14 +123,17 @@ func decodePHC(encodedHash string) (salt, key []byte, params Params, err error) 
 	if err1 != nil || err2 != nil || err3 != nil {
 		return nil, nil, Params{}, fmt.Errorf("invalid Argon2 parameters")
 	}
+	if memory < 1 || memory > 1048576 || timeCost < 1 || timeCost > 100 || threads < 1 || threads > 255 {
+		return nil, nil, Params{}, fmt.Errorf("Argon2 parameters out of bounds")
+	}
 
 	salt, err = decodePHCBase64(segments[4])
-	if err != nil {
-		return nil, nil, Params{}, err
+	if err != nil || len(salt) < 8 {
+		return nil, nil, Params{}, fmt.Errorf("invalid Argon2 salt")
 	}
 	key, err = decodePHCBase64(segments[5])
-	if err != nil {
-		return nil, nil, Params{}, err
+	if err != nil || len(key) < 16 || len(key) > 128 {
+		return nil, nil, Params{}, fmt.Errorf("invalid Argon2 key")
 	}
 
 	return salt, key, Params{MemoryKiB: memory, Iterations: timeCost, Parallelism: threads}, nil

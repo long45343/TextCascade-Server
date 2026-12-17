@@ -148,3 +148,17 @@ func TestLoadCertificateRejectsEmptyPath(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must not be empty")
 }
+
+func TestLoadPemCertificateRejectsMismatchedKey(t *testing.T) {
+	dir := t.TempDir()
+	certPem, _ := generateSelfSignedRsaPem(t)
+	_, otherKeyPem := generateSelfSignedRsaPem(t)
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+	require.NoError(t, os.WriteFile(certPath, []byte(certPem), 0o644))
+	require.NoError(t, os.WriteFile(keyPath, []byte(otherKeyPem), 0o644))
+
+	_, err := hosting.LoadCertificate(certPath)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "private key does not match certificate public key")
+}

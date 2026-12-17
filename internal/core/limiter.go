@@ -14,7 +14,8 @@ type Limiter struct {
 }
 
 type window struct {
-	times []time.Time
+	times    []time.Time
+	lastUsed time.Time
 }
 
 // NewLimiter 构造。
@@ -82,14 +83,23 @@ func (l *Limiter) EnqueueForTest(key string, timestamp time.Time) {
 		l.windows[key] = w
 	}
 	w.times = append(w.times, timestamp)
+	if timestamp.After(w.lastUsed) {
+		w.lastUsed = timestamp
+	}
 }
 
 func (l *Limiter) tryConsume(key string, limit int, now time.Time, maxKeys int, allowNewKey bool) bool {
 	cutoff := now.Add(-time.Minute)
 	w, ok := l.windows[key]
 	if !ok {
-		if !allowNewKey || len(l.windows) >= maxKeys {
+		if !allowNewKey {
+			return false
+		}
+		if len(l.windows) >= maxKeys {
 			l.removeExpiredLocked(cutoff)
+			for len(l.windows) >= maxKeys && len(l.windows) > 0 {
+				l.evictOldestLocked()
+			}
 			if len(l.windows) >= maxKeys {
 				return false
 			}
@@ -101,6 +111,7 @@ func (l *Limiter) tryConsume(key string, limit int, now time.Time, maxKeys int, 
 	for len(w.times) > 0 && !w.times[0].After(cutoff) {
 		w.times = w.times[1:]
 	}
+	w.lastUsed = now
 
 	if len(w.times) >= limit {
 		return false
@@ -108,6 +119,22 @@ func (l *Limiter) tryConsume(key string, limit int, now time.Time, maxKeys int, 
 
 	w.times = append(w.times, now)
 	return true
+}
+
+func (l *Limiter) evictOldestLocked() {
+	var oldestKey string
+	var oldestTime time.Time
+	first := true
+	for key, w := range l.windows {
+		if first || w.lastUsed.Before(oldestTime) {
+			oldestKey = key
+			oldestTime = w.lastUsed
+			first = false
+		}
+	}
+	if !first {
+		delete(l.windows, oldestKey)
+	}
 }
 
 func (l *Limiter) removeExpiredLocked(cutoff time.Time) {

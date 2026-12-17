@@ -4,6 +4,7 @@ package hub
 import (
 	"errors"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,45 +19,68 @@ import (
 	"github.com/long45343/TextCascade-Server/internal/state"
 )
 
-// jobQueue 是自实现无界队列（slice + sync.Cond），TryWrite 恒真（spec §6，1:1 语义）。
+const (
+	defaultJobQueueCapacity        = 256
+	maxSnapshotVersion      uint64 = math.MaxUint64 / 2
+	maxSnapshotVersionJump  uint64 = 1000
+)
+
+// jobQueue 是固定容量有界环形队列，出队时显式置 nil 避免内存滞留。
 type jobQueue struct {
 	mu       sync.Mutex
 	notEmpty *sync.Cond
 	items    []models.UserJob
+	head     int
+	tail     int
+	count    int
 }
 
-func newJobQueue() *jobQueue {
-	q := &jobQueue{}
+func newJobQueue(capacity int) *jobQueue {
+	if capacity <= 0 {
+		capacity = defaultJobQueueCapacity
+	}
+	q := &jobQueue{items: make([]models.UserJob, capacity)}
 	q.notEmpty = sync.NewCond(&q.mu)
 	return q
 }
 
-func (q *jobQueue) push(job models.UserJob) {
+func (q *jobQueue) tryPush(job models.UserJob) bool {
 	q.mu.Lock()
-	q.items = append(q.items, job)
+	if q.count >= len(q.items) {
+		q.mu.Unlock()
+		return false
+	}
+	q.items[q.tail] = job
+	q.tail = (q.tail + 1) % len(q.items)
+	q.count++
 	q.mu.Unlock()
 	q.notEmpty.Signal()
+	return true
 }
 
 func (q *jobQueue) pop() (models.UserJob, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.items) == 0 {
+	if q.count == 0 {
 		return nil, false
 	}
-	job := q.items[0]
-	q.items = q.items[1:]
+	job := q.items[q.head]
+	q.items[q.head] = nil
+	q.head = (q.head + 1) % len(q.items)
+	q.count--
 	return job, true
 }
 
 func (q *jobQueue) wait() models.UserJob {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for len(q.items) == 0 {
+	for q.count == 0 {
 		q.notEmpty.Wait()
 	}
-	job := q.items[0]
-	q.items = q.items[1:]
+	job := q.items[q.head]
+	q.items[q.head] = nil
+	q.head = (q.head + 1) % len(q.items)
+	q.count--
 	return job
 }
 
@@ -103,7 +127,7 @@ func New(username string, cfg *config.RuntimeConfig, processStart time.Time, coo
 		version:      initialVersion,
 		clipBucket:   core.NewBucket(cfg.RateLimit.ClipBurst, float64(cfg.RateLimit.ClipTokensPerSecond), processStart),
 		seenIDs:      core.NewRing(cfg.Limits.SeenIdCapacity),
-		jobs:         newJobQueue(),
+		jobs:         newJobQueue(defaultJobQueueCapacity),
 	}
 	h.lastActivityNs.Store(processStart.UnixNano())
 	return h
@@ -226,10 +250,9 @@ func (h *Hub) StartIfIdle() {
 	}()
 }
 
-// TryWriteJob 对应 C# TryWriteJob：无界队列恒真。
+// TryWriteJob 入队有界任务队列；队列满时返回 false 触发过载断连。
 func (h *Hub) TryWriteJob(job models.UserJob) bool {
-	h.jobs.push(job)
-	return true
+	return h.jobs.tryPush(job)
 }
 
 // RunUserLoop 对应 C# RunUserLoopAsync；重复启动返回错误（C# InvalidOperationException）。
@@ -268,8 +291,12 @@ func (h *Hub) processJob(job models.UserJob, now time.Time) {
 	}
 }
 
-// AcceptSnapshot 对应 C# AcceptSnapshot：预算累计（仅 payload UTF-8 字节）。
+// AcceptSnapshot 对应 C# AcceptSnapshot：预算累计（仅 payload UTF-8 字节）与版本边界过滤。
 func (h *Hub) AcceptSnapshot(hello *protocol.ClientHello) {
+	persisted := h.Version()
+	if !isAllowedSnapshotVersion(persisted, hello.LastServerVersion) {
+		return
+	}
 	h.snapshotMu.Lock()
 	defer h.snapshotMu.Unlock()
 	if h.recoveryWindowClosed {
@@ -284,6 +311,19 @@ func (h *Hub) AcceptSnapshot(hello *protocol.ClientHello) {
 	}
 	h.snapshotCandidates = append(h.snapshotCandidates, hello)
 	h.snapshotBytes += bytes
+}
+
+func isAllowedSnapshotVersion(persisted, candidate uint64) bool {
+	if candidate == 0 || candidate > maxSnapshotVersion {
+		return false
+	}
+	if persisted == 0 {
+		return true
+	}
+	if candidate < persisted {
+		return false
+	}
+	return candidate-persisted <= maxSnapshotVersionJump
 }
 
 // ClassifyClip 对应 C# ClassifyClip：恢复窗口有界队列；满断开提交者。
@@ -310,7 +350,18 @@ func (h *Hub) CloseRecoveryWindow(now time.Time) {
 	}
 	h.recoveryWindowClosed = true
 
-	winner := core.SelectSnapshotWinner(h.snapshotCandidates)
+	h.stateMu.Lock()
+	persisted := h.version
+	h.stateMu.Unlock()
+
+	filteredCandidates := make([]*protocol.ClientHello, 0, len(h.snapshotCandidates))
+	for _, candidate := range h.snapshotCandidates {
+		if isAllowedSnapshotVersion(persisted, candidate.LastServerVersion) {
+			filteredCandidates = append(filteredCandidates, candidate)
+		}
+	}
+
+	winner := core.SelectSnapshotWinner(filteredCandidates)
 	if winner != nil {
 		h.stateMu.Lock()
 		canRestoreLatest := winner.Version > h.version || (winner.Version == h.version && h.latest == nil)

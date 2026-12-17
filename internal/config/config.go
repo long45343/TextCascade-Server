@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -18,6 +19,8 @@ type ServerConfig struct {
 	Bind            string
 	Port            int
 	CertificatePath string
+	TrustedProxies  []string
+	AllowedOrigins  []string
 }
 
 type AuthConfig struct {
@@ -101,7 +104,7 @@ func applyTOMLModel(config RuntimeConfig, model map[string]any) (RuntimeConfig, 
 	if server, ok, err := getTable(model, "server"); err != nil {
 		return config, err
 	} else if ok {
-		warnUnknownKeys(server, "server", []string{"bind", "port", "certificate_path"})
+		warnUnknownKeys(server, "server", []string{"bind", "port", "certificate_path", "trusted_proxies", "allowed_origins"})
 		var err error
 		if config.Server.Bind, err = getString(server, "bind", config.Server.Bind, "server.bind"); err != nil {
 			return config, err
@@ -110,6 +113,12 @@ func applyTOMLModel(config RuntimeConfig, model map[string]any) (RuntimeConfig, 
 			return config, err
 		}
 		if config.Server.CertificatePath, err = getString(server, "certificate_path", config.Server.CertificatePath, "server.certificate_path"); err != nil {
+			return config, err
+		}
+		if config.Server.TrustedProxies, err = getStringSlice(server, "trusted_proxies", config.Server.TrustedProxies, "server.trusted_proxies"); err != nil {
+			return config, err
+		}
+		if config.Server.AllowedOrigins, err = getStringSlice(server, "allowed_origins", config.Server.AllowedOrigins, "server.allowed_origins"); err != nil {
 			return config, err
 		}
 	}
@@ -235,6 +244,26 @@ func getString(table map[string]any, key, fallback, path string) (string, error)
 	return text, nil
 }
 
+func getStringSlice(table map[string]any, key string, fallback []string, path string) ([]string, error) {
+	value, ok := table[key]
+	if !ok {
+		return fallback, nil
+	}
+	rawSlice, ok := value.([]any)
+	if !ok {
+		return nil, fmt.Errorf("TOML key '%s' must be a string array.", path)
+	}
+	result := make([]string, 0, len(rawSlice))
+	for _, item := range rawSlice {
+		text, ok := item.(string)
+		if !ok {
+			return nil, fmt.Errorf("TOML key '%s' must be a string array.", path)
+		}
+		result = append(result, text)
+	}
+	return result, nil
+}
+
 func getInt(table map[string]any, key string, fallback int, path string) (int, error) {
 	value, ok := table[key]
 	if !ok {
@@ -318,6 +347,25 @@ func (c *RuntimeConfig) Validate() error {
 		return errors.New("server.certificate_path must not be empty.")
 	}
 
+	for _, proxy := range c.Server.TrustedProxies {
+		trimmed := strings.TrimSpace(proxy)
+		if trimmed == "" {
+			return errors.New("server.trusted_proxies entries must not be empty.")
+		}
+		if _, err := netip.ParsePrefix(trimmed); err != nil {
+			if _, addrErr := netip.ParseAddr(trimmed); addrErr != nil {
+				return fmt.Errorf("server.trusted_proxies entry '%s' must be a valid IP or CIDR.", proxy)
+			}
+		}
+	}
+
+	for _, origin := range c.Server.AllowedOrigins {
+		trimmed := strings.TrimSpace(origin)
+		if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+			return errors.New("server.allowed_origins entries must be non-empty without whitespace.")
+		}
+	}
+
 	if c.Auth.TokenTtlDays <= 0 {
 		return errors.New("auth.token_ttl_days must be positive.")
 	}
@@ -326,8 +374,14 @@ func (c *RuntimeConfig) Validate() error {
 		return errors.New("auth.token_secret_env must not be empty.")
 	}
 
-	if c.Auth.Argon2MemoryKiB <= 0 || c.Auth.Argon2Iterations <= 0 || c.Auth.Argon2Parallelism <= 0 {
-		return errors.New("Argon2 parameters must be positive.")
+	if c.Auth.Argon2MemoryKiB <= 0 || c.Auth.Argon2MemoryKiB > 1048576 {
+		return errors.New("auth.argon2_memory_kib must be between 1 and 1048576.")
+	}
+	if c.Auth.Argon2Iterations <= 0 || c.Auth.Argon2Iterations > 100 {
+		return errors.New("auth.argon2_iterations must be between 1 and 100.")
+	}
+	if c.Auth.Argon2Parallelism <= 0 || c.Auth.Argon2Parallelism > 255 {
+		return errors.New("auth.argon2_parallelism must be between 1 and 255.")
 	}
 
 	if c.TokenSecret == nil || len(c.TokenSecret) < 32 {

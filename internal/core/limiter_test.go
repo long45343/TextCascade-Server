@@ -55,14 +55,19 @@ func TestSuccessResetsUserWindowButNotIPWindow(t *testing.T) {
 	assert.False(t, limiter.TryConsumeLoginLimit("1.1.1.1", "alice", now, cfg))
 }
 
-func TestMaxKeysRejectsNewKeyWhenFull(t *testing.T) {
+func TestMaxKeysEvictsOldestWhenFull(t *testing.T) {
 	limiter := NewLimiter()
 	now := time.Unix(1760000000, 0).UTC()
 	cfg := limiterConfig(2, 2, 4)
 
 	assert.True(t, limiter.TryConsumeLoginLimit("1.1.1.1", "alice", now, cfg))
-	assert.True(t, limiter.TryConsumeLoginLimit("2.2.2.2", "bob", now, cfg))
-	assert.False(t, limiter.TryConsumeLoginLimit("3.3.3.3", "carol", now, cfg))
+	assert.True(t, limiter.TryConsumeLoginLimit("2.2.2.2", "bob", now.Add(time.Second), cfg))
+	// 第 3 个用户仍应成功登录，并淘汰最旧条目以维持总键数 <= maxKeys(4)。
+	assert.True(t, limiter.TryConsumeLoginLimit("3.3.3.3", "carol", now.Add(2*time.Second), cfg))
+	assert.False(t, limiter.HasWindowKey("ip:1.1.1.1"))
+	assert.False(t, limiter.HasWindowKey("user:alice"))
+	assert.True(t, limiter.HasWindowKey("ip:3.3.3.3"))
+	assert.True(t, limiter.HasWindowKey("user:carol"))
 }
 
 func TestExpiredEntriesAreLazilyRemoved(t *testing.T) {

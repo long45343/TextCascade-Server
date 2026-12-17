@@ -73,6 +73,12 @@ func RunConnection(provisional *models.Connection, payload auth.TokenPayload, cf
 	hub := srv.GetOrCreateHub(payload.Subject)
 	// C# 转正时创建全新 ConnectionContext（新 StateBag：新队列/新 CTS/新 hello 截止）。
 	connection := models.NewConnection(provisional.ID, payload.Subject, hello.ClientID, hello.ClientName, provisional.Conn, cfg)
+	connection.SetAuth(payload.Version, payload.ExpiresAtUnix)
+	connection.SetSlotReleaser(provisional.SlotReleaser())
+	provisional.Conn.SetCloseHandler(func(int, string) error {
+		connection.State.SignalPeerGone()
+		return nil
+	})
 	connection.AttachHub(hub)
 	hub.AddConnection(connection)
 	logging.SecurityEvent(srv.Logger(), "connect",
@@ -94,6 +100,7 @@ func RunConnection(provisional *models.Connection, payload auth.TokenPayload, cf
 	}()
 	go func() {
 		readLoop(connection, cfg, srv)
+		connection.State.Cancel()
 		<-done
 		srv.CancelConnection(connection, "disconnected")
 	}()
@@ -186,7 +193,7 @@ func readLoop(c *models.Connection, cfg *config.RuntimeConfig, srv *sync.Server)
 
 		parse, parseErr := protocol.ParseClientMessage(received.Payload, cfg)
 		if parseErr != nil {
-			codeName := parseErr.CodeName
+			codeName := parseErr.CodeName()
 			logging.SecurityEvent(srv.Logger(), "reject",
 				logging.Field{Key: "username", Value: c.Username},
 				logging.Field{Key: "code", Value: codeName},
@@ -271,6 +278,7 @@ func sendLoop(c *models.Connection) {
 				return
 			}
 			c.State.WriteMu().Lock()
+			_ = c.Conn.SetWriteDeadline(time.Now().Add(writeWait))
 			err := c.Conn.WriteMessage(websocket.TextMessage, payload)
 			c.State.WriteMu().Unlock()
 			if err != nil {

@@ -41,7 +41,7 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	b.WriteString("Z ")
 	b.WriteString(levelName(r.Level))
 	b.WriteByte(' ')
-	b.WriteString(r.Message)
+	b.WriteString(sanitizeLogMessage(r.Message))
 
 	attrs := make([]slog.Attr, 0, len(h.attrs)+r.NumAttrs())
 	attrs = append(attrs, h.attrs...)
@@ -100,7 +100,7 @@ func levelName(level slog.Level) string {
 func formatValue(v slog.Value) string {
 	switch v.Kind() {
 	case slog.KindString:
-		return v.String()
+		return formatLogString(v.String())
 	case slog.KindBool:
 		return strconv.FormatBool(v.Bool())
 	case slog.KindInt64:
@@ -114,8 +114,42 @@ func formatValue(v slog.Value) string {
 	case slog.KindDuration:
 		return v.Duration().String()
 	default:
-		return fmt.Sprint(v.Any())
+		return formatLogString(fmt.Sprint(v.Any()))
 	}
+}
+
+func sanitizeLogMessage(msg string) string {
+	if !needsLogQuote(msg) {
+		return msg
+	}
+	var b strings.Builder
+	b.Grow(len(msg))
+	for i := 0; i < len(msg); i++ {
+		c := msg[i]
+		if c < 0x20 || c == 0x7F {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func formatLogString(s string) string {
+	if !needsLogQuote(s) {
+		return s
+	}
+	return strconv.Quote(s)
+}
+
+func needsLogQuote(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7F || c == ' ' || c == '"' || c == '\\' {
+			return true
+		}
+	}
+	return false
 }
 
 // Field 是安全事件的一个键值对。

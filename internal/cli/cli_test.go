@@ -201,6 +201,46 @@ func TestRevokeAtLongMaxWatermarkFailsFast(t *testing.T) {
 	assert.Equal(t, originalJSON, string(data))
 }
 
+func TestPasswdIncrementsTokenVersionAndWatermark(t *testing.T) {
+	dir := t.TempDir()
+	usersPath := filepath.Join(dir, "users.json")
+	writeUsersFile(t, usersPath, `{
+  "nextTokenVersion": 9,
+  "users": [
+    {"username": "bob", "passwordHash": "`+cliValidHash+`", "tokenVersion": 4, "disabled": false}
+  ]
+}`)
+	configPath := configFor(t, usersPath)
+
+	exit := withStdin(t, "new-secret-password", []string{"user", "passwd", "--username", "bob", "--password-stdin", "--config", configPath})
+	assert.Equal(t, Ok, exit)
+
+	loaded, err := users.Load(usersPath)
+	require.NoError(t, err)
+	require.Len(t, loaded.Users, 1)
+	assert.EqualValues(t, 9, loaded.Users[0].TokenVersion)
+	assert.EqualValues(t, 10, loaded.NextTokenVersion)
+}
+
+func TestPasswdAtLongMaxWatermarkFailsFastFileUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	usersPath := filepath.Join(dir, "users.json")
+	originalJSON := `{
+  "nextTokenVersion": 9223372036854775807,
+  "users": [
+    {"username": "bob", "passwordHash": "` + cliValidHash + `", "tokenVersion": 1, "disabled": false}
+  ]
+}`
+	writeUsersFile(t, usersPath, originalJSON)
+	configPath := configFor(t, usersPath)
+
+	exit := withStdin(t, "new-secret-password", []string{"user", "passwd", "--username", "bob", "--password-stdin", "--config", configPath})
+	assert.Equal(t, Error, exit)
+	data, err := os.ReadFile(usersPath)
+	require.NoError(t, err)
+	assert.Equal(t, originalJSON, string(data))
+}
+
 func assertNoTmpFiles(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

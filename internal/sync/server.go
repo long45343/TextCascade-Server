@@ -4,6 +4,7 @@ package sync
 
 import (
 	"log/slog"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,12 +23,22 @@ import (
 	"github.com/long45343/TextCascade-Server/internal/users"
 )
 
+const (
+	MaxGlobalConnections = 256
+	MaxUserConnections   = 16
+	shutdownCloseTimeout = 2 * time.Second
+)
+
 // Server 对应 C# SyncServer。
 type Server struct {
 	registry *hub.Registry
 
 	pendingMu     sync.Mutex
 	pendingHellos []*models.Connection
+
+	connLimitMu sync.Mutex
+	totalConns  int
+	userConns   map[string]int
 
 	hasher auth.PasswordHasher
 	clk    clock.Clock
@@ -36,6 +47,7 @@ type Server struct {
 	lookup atomic.Pointer[map[string]users.UserRecord]
 
 	loginDummyHash string
+	verifySem      chan struct{}
 	logger         *slog.Logger
 	processStart   time.Time
 	cfg            *config.RuntimeConfig
@@ -45,11 +57,19 @@ type Server struct {
 // New 对应 C# SyncServer 构造。
 func New(cfg *config.RuntimeConfig, f *users.UsersFile, store *state.Store, hasher auth.PasswordHasher, clk clock.Clock, logger *slog.Logger) *Server {
 	lookup := f.BuildLookup()
+	verifyConcurrency := runtime.NumCPU()
+	if verifyConcurrency < 2 {
+		verifyConcurrency = 2
+	} else if verifyConcurrency > 8 {
+		verifyConcurrency = 8
+	}
 	s := &Server{
 		registry:     hub.NewRegistry(),
+		userConns:    make(map[string]int),
 		hasher:       hasher,
 		clk:          clk,
 		store:        store,
+		verifySem:    make(chan struct{}, verifyConcurrency),
 		logger:       logger,
 		processStart: clk.Now(),
 		cfg:          cfg,
@@ -90,10 +110,72 @@ func (s *Server) UserLookup() map[string]users.UserRecord {
 	return *s.lookup.Load()
 }
 
-// ReplaceUserLookup 对应 C# ReplaceUserLookup（atomic.Pointer 等价 Volatile.Write）。
+// ReplaceUserLookup 对应 C# ReplaceUserLookup（atomic.Pointer 等价 Volatile.Write），
+// 并立即踢出被删除、禁用或 TokenVersion 已失效的活跃连接。
 func (s *Server) ReplaceUserLookup(f *users.UsersFile) {
 	replacement := f.BuildLookup()
 	s.lookup.Store(&replacement)
+
+	var revoked []*models.Connection
+	isConnRevoked := func(c *models.Connection) bool {
+		user, ok := replacement[c.Username]
+		if !ok || user.Disabled {
+			return true
+		}
+		if tv := c.TokenVersion(); tv > 0 && tv != user.TokenVersion {
+			return true
+		}
+		return false
+	}
+
+	for _, h := range s.registry.All() {
+		for _, conn := range h.Connections() {
+			if isConnRevoked(conn) {
+				revoked = append(revoked, conn)
+			}
+		}
+	}
+
+	s.pendingMu.Lock()
+	for _, pending := range s.pendingHellos {
+		if isConnRevoked(pending) {
+			revoked = append(revoked, pending)
+		}
+	}
+	s.pendingMu.Unlock()
+
+	for _, conn := range revoked {
+		s.kickConnectionWithBye(conn, "credentials_revoked")
+	}
+}
+
+// TryAcquireConnectionSlot 申请一条全局与单用户并发 WebSocket 连接槽位。
+func (s *Server) TryAcquireConnectionSlot(username string) bool {
+	s.connLimitMu.Lock()
+	defer s.connLimitMu.Unlock()
+	if s.totalConns >= MaxGlobalConnections {
+		return false
+	}
+	if s.userConns[username] >= MaxUserConnections {
+		return false
+	}
+	s.totalConns++
+	s.userConns[username]++
+	return true
+}
+
+// ReleaseConnectionSlot 归还一条 WebSocket 连接槽位。
+func (s *Server) ReleaseConnectionSlot(username string) {
+	s.connLimitMu.Lock()
+	defer s.connLimitMu.Unlock()
+	if s.totalConns > 0 {
+		s.totalConns--
+	}
+	if count := s.userConns[username]; count > 1 {
+		s.userConns[username] = count - 1
+	} else {
+		delete(s.userConns, username)
+	}
 }
 
 // LoginDeps 为 auth.HandleLogin 装配协作者。
@@ -110,6 +192,7 @@ func (s *Server) LoginDeps() *auth.LoginDeps {
 		},
 		DummyHash: s.loginDummyHash,
 		Logger:    s.logger,
+		VerifySem: s.verifySem,
 	}
 }
 
@@ -126,6 +209,8 @@ func (s *Server) GetOrCreateHub(username string) *hub.Hub {
 // ScanHeartbeats 对应 C# ScanHeartbeats（1s 扫描器调用）。
 func (s *Server) ScanHeartbeats(now time.Time) {
 	timeout := s.cfg.Limits.HeartbeatTimeoutSeconds
+	nowUnix := now.Unix()
+	var expiredAuth []*models.Connection
 	for _, h := range s.registry.All() {
 		var timedOut []*models.Connection
 
@@ -134,6 +219,10 @@ func (s *Server) ScanHeartbeats(now time.Time) {
 		pingBytes := protocol.MarshalPing(now)
 		for i := len(h.ConnectionsUnlocked()) - 1; i >= 0; i-- {
 			connection := h.ConnectionsUnlocked()[i]
+			if exp := connection.ExpiresAtUnix(); exp > 0 && nowUnix >= exp {
+				expiredAuth = append(expiredAuth, connection)
+				continue
+			}
 			if !connection.State.HelloReceived() && !now.Before(connection.State.HelloDeadline()) {
 				timedOut = append(timedOut, connection)
 				continue
@@ -144,6 +233,7 @@ func (s *Server) ScanHeartbeats(now time.Time) {
 				connection.State.MarkPingAwaitingPong()
 				if !connection.State.TryEnqueueSend(pingBytes) && connection.State.MarkClosed() {
 					connection.State.Cancel()
+					connection.ReleaseSlot()
 				}
 			}
 
@@ -173,6 +263,10 @@ func (s *Server) ScanHeartbeats(now time.Time) {
 	var expired []*models.Connection
 	s.pendingMu.Lock()
 	for _, pending := range s.pendingHellos {
+		if exp := pending.ExpiresAtUnix(); exp > 0 && nowUnix >= exp {
+			expiredAuth = append(expiredAuth, pending)
+			continue
+		}
 		if pending.State.HelloReceived() {
 			continue
 		}
@@ -181,6 +275,9 @@ func (s *Server) ScanHeartbeats(now time.Time) {
 		}
 	}
 	s.pendingMu.Unlock()
+	for _, connection := range expiredAuth {
+		s.kickConnectionWithBye(connection, "token_expired")
+	}
 	for _, connection := range expired {
 		s.enqueueHelloTimeout(connection)
 	}
@@ -255,16 +352,31 @@ func (s *Server) closeAfterHelloTimeout(connection *models.Connection) {
 	}
 }
 
+func (s *Server) kickConnectionWithBye(connection *models.Connection, reason string) {
+	if !connection.State.IsClosed() && connection.Conn != nil {
+		bye := protocol.MarshalBye(reason)
+		_ = connection.WriteData(bye)
+		_ = connection.Conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason),
+			time.Now().Add(time.Second))
+	}
+	s.CancelConnection(connection, reason)
+}
+
 // CancelConnection 对应 C# CancelConnection：MarkClosed 守卫行为保留
 // （含 §13.9 静默熔断现状——本方法产生 disconnect 安全事件，队列满路径不产生）。
 func (s *Server) CancelConnection(connection *models.Connection, reason string) {
 	s.UnregisterPendingHello(connection)
 	if !connection.State.MarkClosed() {
+		connection.ReleaseSlot()
 		return
 	}
 	connection.State.Cancel()
+	connection.ReleaseSlot()
 	// 解除读循环阻塞（等价 C# ReceiveAsync 因 CTS 取消而抛出）。
-	_ = connection.Conn.UnderlyingConn().Close()
+	if connection.Conn != nil {
+		_ = connection.Conn.UnderlyingConn().Close()
+	}
 	if h := connection.Hub(); h != nil {
 		h.RemoveConnection(connection)
 		logging.SecurityEvent(s.logger, "disconnect",
@@ -280,24 +392,28 @@ func (s *Server) CancelConnection(connection *models.Connection, reason string) 
 // 不产生 disconnect 安全事件（§13.9）。
 func (s *Server) EnqueueImmediateClose(connection *models.Connection, reason string) {
 	_ = reason
+	s.UnregisterPendingHello(connection)
 	if !connection.State.MarkClosed() {
+		connection.ReleaseSlot()
 		return
 	}
 	connection.State.Cancel()
-	_ = connection.Conn.UnderlyingConn().Close()
+	connection.ReleaseSlot()
+	if connection.Conn != nil {
+		_ = connection.Conn.UnderlyingConn().Close()
+	}
 	if h := connection.Hub(); h != nil {
 		h.RemoveConnection(connection)
 	}
 }
 
-// Shutdown 对应 C# ShutdownAsync：bye → 1001 → drain → 取消全部连接 → 同步 flush。
-// 34 秒无超时 close 握手现状原样保留（§13.8）。
+// Shutdown 对应 C# ShutdownAsync：bye → 1001 → 带硬超时等待 Close 握手 → 强断 → 同步 flush。
 func (s *Server) Shutdown(drain time.Duration, now time.Time) {
 	bye := protocol.MarshalBye("server_shutdown")
 	var closeDone []chan struct{}
 	for _, h := range s.registry.All() {
 		for _, connection := range h.Connections() {
-			if connection.State.IsClosed() {
+			if connection.State.IsClosed() || connection.Conn == nil {
 				continue
 			}
 			if connection.State.TryEnqueueSend(bye) {
@@ -311,15 +427,38 @@ func (s *Server) Shutdown(drain time.Duration, now time.Time) {
 		}
 	}
 
-	// Spec §7：广播 bye 后先以 1001 关闭，再等待短暂 drain。
-	for _, done := range closeDone {
-		<-done
+	// Spec §7：广播 bye 后以 1001 关闭，等待最多 shutdownCloseTimeout，超时立即强断并刷盘。
+	timedOut := false
+	if len(closeDone) > 0 {
+		allClosed := make(chan struct{})
+		go func() {
+			for _, done := range closeDone {
+				<-done
+			}
+			close(allClosed)
+		}()
+		timer := time.NewTimer(shutdownCloseTimeout)
+		select {
+		case <-allClosed:
+			timer.Stop()
+		case <-timer.C:
+			timedOut = true
+		}
 	}
-	time.Sleep(drain)
+	if !timedOut && drain > 0 {
+		time.Sleep(drain)
+	}
+
 	for _, h := range s.registry.All() {
 		for _, connection := range h.Connections() {
 			s.CancelConnection(connection, "server_shutdown")
 		}
+	}
+	s.pendingMu.Lock()
+	pending := append([]*models.Connection(nil), s.pendingHellos...)
+	s.pendingMu.Unlock()
+	for _, connection := range pending {
+		s.CancelConnection(connection, "server_shutdown")
 	}
 
 	s.store.Flush()
